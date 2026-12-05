@@ -1,9 +1,8 @@
 import os
 import json
 import re
-from datetime import datetime
-import requests
-from bs4 import BeautifulSoup
+from datetime import datetime, timedelta
+from playwright.sync_api import sync_playwright
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -16,109 +15,130 @@ gc = gspread.authorize(creds)
 SHEET_URL = os.environ["SHEET_URL"]
 ws = gc.open_by_url(SHEET_URL).worksheet("전체 공고")
 
-# 기존 공고 중복 체크용 (공고명 + 법인명 기준)
+# 기존 공고 중복 체크 (법인명 + 공고명 기준)
 existing_rows = ws.get_all_values()[1:]
 existing_keys = {(r[3].strip(), r[4].strip()) for r in existing_rows if len(r) >= 5}
 
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-TODAY = datetime.now().strftime("%Y-%m-%d")
+TODAY_DT = datetime.now()
+TODAY = TODAY_DT.strftime("%Y-%m-%d")
 
 
-def classify_type(title: str) -> str:
-    lower = title.lower()
-    if any(k in lower for k in ["파트", "part", "단기", "기말감사"]):
-        return "파트타임"
-    if any(k in lower for k in ["인턴", "intern", "체험형", "조회서"]):
-        return "인턴"
-    return "기타"
+def dday_to_date(dday_str: str) -> str:
+    """D-5 같은 표기를 실제 마감 날짜(YYYY-MM-DD (D-5))로 변환"""
+    m = re.search(r"D-(\d+)", dday_str)
+    if m:
+        days = int(m.group(1))
+        target = (TODAY_DT + timedelta(days=days)).strftime("%Y-%m-%d")
+        return f"{target} ({dday_str})"
+    return dday_str
 
 
-def scrape_kicpa():
-    """한국공인회계사회(KICPA) 구인게시판 (로컬 + 빅4 파트타임/수습 포함)"""
-    url = "https://www.kicpa.or.kr/home/jobOffrSrchNewGnrl/list.face?listCnt=30&ijEmpSep=all&"
-    res = requests.get(url, headers=HEADERS, timeout=15)
-    soup = BeautifulSoup(res.text, "html.parser")
+def scrape_hbmons():
+    """회법몬(hbmons.com)에서 진행 중인 인턴 및 파트타임 공고 전체 수집"""
     results = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(locale="ko-KR")
+        page.goto("https://hbmons.com/", wait_until="networkidle", timeout=60000)
+        page.wait_for_timeout(3000)
 
-    for tr in soup.select("table tbody tr"):
-        tds = tr.select("td")
-        if len(tds) < 4:
-            continue
-        title_el = tr.select_one("a")
-        if not title_el:
-            continue
-        title = title_el.get_text(strip=True)
-        job_type = classify_type(title)
-        if job_type == "기타":
-            continue  # 정규직만 뽑는 공고는 제외
+        # 메인 공고 리스트 카드 추출 (MM-DD|법인명|D-숫자 또는 상설 패턴)
+        items = page.evaluate("""
+            () => {
+                const metaRegex = /\\d{2}-\\d{2}\\s*\\|\\s*[^|]+\\s*\\|\\s*(D-\\d+|상설|상시)/;
+                const candidates = Array.from(document.querySelectorAll('a, div, li, article'));
+                const matched = [];
 
-        # 법인명 추출 (대괄호 안 텍스트 우선)
-        m = re.search(r"\[(.*?)\]", title)
-        firm = m.group(1).strip() if m else tds[2].get_text(strip=True)
-        link = "https://www.kicpa.or.kr/home/jobOffrSrchNewGnrl/list.face?listCnt=30&ijEmpSep=all&"
+                for (const el of candidates) {
+                    const text = (el.innerText || '').trim();
+                    if (!text || text.length > 350) continue;
+                    if (!metaRegex.test(text)) continue;
+
+                    // 하위 요소 중에 같은 패턴을 가진 더 작은 카드가 있으면 부모는 건너뜀
+                    const hasSmallerChild = Array.from(el.querySelectorAll('a, div, li, article')).some(child => {
+                        const ct = (child.innerText || '').trim();
+                        return ct.length > 0 && ct.length < text.length && metaRegex.test(ct);
+                    });
+                    if (hasSmallerChild) continue;
+
+                    // 링크 추출
+                    let href = '';
+                    if (el.tagName === 'A' && el.href) {
+                        href = el.href;
+                    } else {
+                        const a = el.querySelector('a[href^="http"]') || el.closest('a[href^="http"]');
+                        if (a) href = a.href;
+                    }
+
+                    matched.push({ text, href });
+                }
+                return matched;
+            }
+        """)
+        browser.close()
+
+    seen = set()
+    for item in items:
+        lines = [line.strip() for line in item["text"].splitlines() if line.strip()]
+        if len(lines) < 2:
+            continue
+
+        # 메타 줄 (예: 12-03|삼정KPMG|D-8) 찾기
+        meta_idx = -1
+        for i, line in enumerate(lines):
+            if "|" in line and re.search(r"\d{2}-\d{2}\s*\|", line):
+                meta_idx = i
+                break
+        if meta_idx == -1:
+            continue
+
+        meta_parts = [p.strip() for p in lines[meta_idx].split("|")]
+        if len(meta_parts) < 3:
+            continue
+
+        firm = meta_parts[1]
+        dday = meta_parts[2]
+
+        # 태그/구분 판별 (메타 줄 이전의 앞부분 텍스트 기준)
+        head_text = " ".join(lines[:meta_idx])
+        if "파트" in head_text or "part" in head_text.lower():
+            job_type = "파트타임"
+        elif "인턴" in head_text or "intern" in head_text.lower():
+            job_type = "인턴"
+        else:
+            continue  # 정규직, 일반 계약직 제외
+
+        # 공고명 추출 (메타 줄 바로 윗줄 또는 가장 긴 줄)
+        title_candidates = [l for l in lines[:meta_idx] if len(l) >= 5]
+        title = title_candidates[-1] if title_candidates else lines[0]
+
+        # 공고명 안에 기간(예: 2026.12.21~'27.2.12)이 적혀 있으면 추출
+        period_m = re.search(r"(\d{2,4}[./-]\d{1,2}[./-]\d{1,2}\s*[~-]\s*['’]?\d{2,4}[./-]\d{1,2}[./-]\d{1,2}|\d+개월)", title)
+        period = period_m.group(1) if period_m else "공고 상세 확인"
+
+        key = (firm, title)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        link = item["href"] if item["href"] and item["href"].startswith("http") else "https://hbmons.com/"
+        safe_link = link.replace('"', '""')
 
         results.append({
             "type": job_type,
             "firm": firm,
             "title": title,
-            "deadline": "공고 확인 (KICPA)",
-            "period": "공고 확인 필요",
-            "source": "한국공인회계사회(KICPA)",
-            "link": link,
+            "deadline": dday_to_date(dday),
+            "period": period,
+            "source": "회법몬",
+            "link_formula": f'=HYPERLINK("{safe_link}", "{safe_link}")',
         })
-    return results
 
-
-def scrape_saramin():
-    """사람인 회계법인 인턴 / 파트타임 검색"""
-    queries = ["회계법인 인턴", "회계법인 파트타임", "회계법인 조회서"]
-    results = []
-    seen = set()
-
-    for q in queries:
-        url = f"https://www.saramin.co.kr/zf_user/search/recruit?searchword={q}&recruitSort=reg_dt"
-        res = requests.get(url, headers=HEADERS, timeout=15)
-        soup = BeautifulSoup(res.text, "html.parser")
-
-        for item in soup.select(".item_recruit"):
-            title_el = item.select_one(".job_tit a")
-            corp_el = item.select_one(".corp_name a")
-            date_el = item.select_one(".job_date .date")
-            if not (title_el and corp_el):
-                continue
-
-            firm = corp_el.get_text(strip=True)
-            if "회계법인" not in firm and "회계" not in firm:
-                continue
-
-            title = title_el.get_text(strip=True)
-            job_type = classify_type(title)
-            if job_type == "기타":
-                continue
-
-            key = (firm, title)
-            if key in seen:
-                continue
-            seen.add(key)
-
-            href = title_el.get("href", "")
-            link = f"https://www.saramin.co.kr{href}" if href.startswith("/") else href
-            deadline = date_el.get_text(strip=True) if date_el else "채용시 마감"
-
-            results.append({
-                "type": job_type,
-                "firm": firm,
-                "title": title,
-                "deadline": deadline,
-                "period": "공고 상세 확인",
-                "source": "사람인",
-                "link": link,
-            })
     return results
 
 
 def main():
-    all_jobs = scrape_kicpa() + scrape_saramin()
+    all_jobs = scrape_hbmons()
     new_rows = []
 
     for job in all_jobs:
@@ -126,7 +146,6 @@ def main():
         if key in existing_keys:
             continue
         existing_keys.add(key)
-        # A열(지원 완료), B열(지원 제외)는 FALSE로 추가 -> 자동으로 파란색 표시
         new_rows.append([
             False,
             False,
@@ -136,17 +155,20 @@ def main():
             job["deadline"],
             job["period"],
             job["source"],
-            job["link"],
+            job["link_formula"],
             TODAY,
         ])
 
     if new_rows:
-        # 현재 데이터가 채워진 마지막 행 다음 줄에 삽입 (체크박스 서식 유지)
         next_row = len(existing_rows) + 2
-        ws.update(f"A{next_row}", new_rows, value_input_option="USER_ENTERED")
-        print(f"신규 공고 {len(new_rows)}건 추가 완료")
+        ws.update(
+            range_name=f"A{next_row}",
+            values=new_rows,
+            value_input_option="USER_ENTERED",
+        )
+        print(f"회법몬 신규 공고 {len(new_rows)}건 추가 완료")
     else:
-        print("신규 공고 없음")
+        print("신규 공고 없음 (수집된 총 공고 수:", len(all_jobs), ")")
 
 
 if __name__ == "__main__":
