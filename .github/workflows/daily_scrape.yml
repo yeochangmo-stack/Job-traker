@@ -3,7 +3,8 @@ name: Daily Accounting Job Scraper
 on:
   schedule:
     - cron: '30 23 * * *' # 매일 한국시간 오전 8시 30분 (UTC 23:30)
-  workflow_dispatch:       # 원할 때 수동 실행 버튼 활성화
+    - cron: '0 9 * * *'   # 매일 한국시간 오후 6시 00분 (UTC 09:00)
+  workflow_dispatch:       # 수동 실행 버튼
 
 jobs:
   run-scraper:
@@ -14,7 +15,9 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install dependencies
-        run: pip install requests beautifulsoup4 gspread google-auth
+        run: |
+          pip install playwright gspread google-auth
+          playwright install chromium
       - name: Run scraper
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
