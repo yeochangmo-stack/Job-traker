@@ -1,0 +1,22 @@
+name: Daily Accounting Job Scraper
+
+on:
+  schedule:
+    - cron: '30 23 * * *' # 매일 한국시간 오전 8시 30분 (UTC 23:30)
+  workflow_dispatch:       # 원할 때 수동 실행 버튼 활성화
+
+jobs:
+  run-scraper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 gspread google-auth
+      - name: Run scraper
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          SHEET_URL: ${{ secrets.SHEET_URL }}
+        run: python scraper.py
